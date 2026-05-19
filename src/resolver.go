@@ -2,20 +2,16 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"net/netip"
-	"net/url"
 	"os"
-	"path"
-	"strings"
-	"sync"
-	"time"
+	"path/filepath"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	corev1listers "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
 )
 
 var (
@@ -28,108 +24,24 @@ type PodResolver interface {
 }
 
 type KubernetesPodResolver struct {
-	apiServer string
 	namespace string
-	token     string
-	client    *http.Client
-	ttl       time.Duration
-
-	mu    sync.RWMutex
-	cache map[string]podCacheEntry
+	lister    corev1listers.PodLister
 }
 
-type podCacheEntry struct {
-	ip        netip.Addr
-	expiresAt time.Time
-}
-
-func NewKubernetesPodResolver(cfg Config, client *http.Client, token string) *KubernetesPodResolver {
+func NewKubernetesPodResolver(lister corev1listers.PodLister, namespace string) *KubernetesPodResolver {
 	return &KubernetesPodResolver{
-		apiServer: cfg.K8sAPIServer,
-		namespace: cfg.K8sNamespace,
-		token:     token,
-		client:    client,
-		ttl:       cfg.PodCacheTTL,
-		cache:     make(map[string]podCacheEntry),
+		namespace: namespace,
+		lister:    lister,
 	}
 }
 
-func (r *KubernetesPodResolver) ResolvePodIP(ctx context.Context, podName string) (netip.Addr, error) {
-	if ip, ok := r.getCached(podName); ok {
-		return ip, nil
-	}
-
-	podIP, err := r.fetchPodIP(ctx, podName)
+func (r *KubernetesPodResolver) ResolvePodIP(_ context.Context, podName string) (netip.Addr, error) {
+	pod, err := r.lister.Pods(r.namespace).Get(podName)
 	if err != nil {
-		return netip.Addr{}, err
-	}
-	r.setCached(podName, podIP)
-	return podIP, nil
-}
-
-func (r *KubernetesPodResolver) getCached(podName string) (netip.Addr, bool) {
-	if r.ttl <= 0 {
-		return netip.Addr{}, false
-	}
-	r.mu.RLock()
-	entry, ok := r.cache[podName]
-	r.mu.RUnlock()
-	if !ok || time.Now().After(entry.expiresAt) {
-		return netip.Addr{}, false
-	}
-	return entry.ip, true
-}
-
-func (r *KubernetesPodResolver) setCached(podName string, ip netip.Addr) {
-	if r.ttl <= 0 {
-		return
-	}
-	r.mu.Lock()
-	r.cache[podName] = podCacheEntry{ip: ip, expiresAt: time.Now().Add(r.ttl)}
-	r.mu.Unlock()
-}
-
-func (r *KubernetesPodResolver) fetchPodIP(ctx context.Context, podName string) (netip.Addr, error) {
-	if r.apiServer == "" {
-		return netip.Addr{}, fmt.Errorf("K8S_API_SERVER is required outside in-cluster environments")
-	}
-	apiURL, err := url.Parse(r.apiServer)
-	if err != nil {
-		return netip.Addr{}, err
-	}
-	apiURL.Path = path.Join("/api/v1/namespaces", r.namespace, "pods", podName)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL.String(), nil)
-	if err != nil {
-		return netip.Addr{}, err
-	}
-	if r.token != "" {
-		req.Header.Set("Authorization", "Bearer "+r.token)
-	}
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := r.client.Do(req)
-	if err != nil {
-		return netip.Addr{}, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusNotFound {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return netip.Addr{}, ErrPodNotFound
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return netip.Addr{}, fmt.Errorf("kubernetes api status %d: %s", resp.StatusCode, string(body))
-	}
-
-	var pod struct {
-		Status struct {
-			PodIP string `json:"podIP"`
-		} `json:"status"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&pod); err != nil {
-		return netip.Addr{}, err
+		if apierrors.IsNotFound(err) {
+			return netip.Addr{}, ErrPodNotFound
+		}
+		return netip.Addr{}, fmt.Errorf("get pod from informer cache: %w", err)
 	}
 	if pod.Status.PodIP == "" {
 		return netip.Addr{}, ErrPodNoIP
@@ -141,40 +53,21 @@ func (r *KubernetesPodResolver) fetchPodIP(ctx context.Context, podName string) 
 	return ip, nil
 }
 
-func BuildKubernetesHTTPClient(cfg Config) (*http.Client, string, error) {
-	token := cfg.K8sBearerToken
-	if token == "" && cfg.K8sBearerTokenFile != "" {
-		tokenBytes, err := os.ReadFile(cfg.K8sBearerTokenFile)
-		if err == nil {
-			token = strings.TrimSpace(string(tokenBytes))
-		}
+func BuildKubernetesConfig() (*rest.Config, error) {
+	config, err := rest.InClusterConfig()
+	if err == nil {
+		return config, nil
 	}
 
-	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
-	if cfg.K8sSkipTLSVerify {
-		tlsConfig.InsecureSkipVerify = true
-	} else if cfg.K8sCAFile != "" {
-		caBytes, err := os.ReadFile(cfg.K8sCAFile)
-		if err == nil {
-			pool, err := x509.SystemCertPool()
-			if err != nil {
-				pool = x509.NewCertPool()
-			}
-			pool.AppendCertsFromPEM(caBytes)
-			tlsConfig.RootCAs = pool
+	kubeconfigPath := os.Getenv("KUBECONFIG")
+	if kubeconfigPath == "" {
+		home, homeErr := os.UserHomeDir()
+		if homeErr == nil && home != "" {
+			kubeconfigPath = filepath.Join(home, ".kube", "config")
 		}
 	}
-
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig:       tlsConfig,
-			MaxIdleConns:          128,
-			MaxIdleConnsPerHost:   32,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   10 * time.Second,
-			ExpectContinueTimeout: time.Second,
-		},
+	if kubeconfigPath == "" {
+		return nil, err
 	}
-	return client, token, nil
+	return clientcmd.BuildConfigFromFlags("", kubeconfigPath)
 }

@@ -105,6 +105,38 @@ func TestServerProxiesWhenPodIPMatches(t *testing.T) {
 	}
 }
 
+func TestServerProxiesWebSocketUpgradeHeaders(t *testing.T) {
+	cfg := testConfig()
+	ip := netip.MustParseAddr("10.244.1.23")
+	server := NewServer(cfg, staticResolver{ip: ip}, testLogger())
+	server.proxy.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if !isWebSocketRequest(r) {
+			t.Fatalf("upstream request is missing websocket upgrade headers: connection=%q upgrade=%q", r.Header.Get("Connection"), r.Header.Get("Upgrade"))
+		}
+		return &http.Response{
+			StatusCode: http.StatusNoContent,
+			Status:     "204 No Content",
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("")),
+			Request:    r,
+		}, nil
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "http://pod-a.example.com/ws", nil)
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Sec-WebSocket-Version", "13")
+	req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	req.AddCookie(&http.Cookie{Name: cfg.JWTCookieName, Value: signedToken(t, cfg.JWTSecret, cfg.JWTPodIPClaim, ip.String())})
+	rec := httptest.NewRecorder()
+
+	server.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("got status %d, want %d", rec.Code, http.StatusNoContent)
+	}
+}
+
 func TestServerReturnsServiceUnavailableForResolverError(t *testing.T) {
 	cfg := testConfig()
 	server := NewServer(cfg, staticResolver{err: errors.New("api down")}, testLogger())
@@ -127,9 +159,7 @@ func testConfig() Config {
 		JWTPodIPClaim: "pod",
 		HostSuffix:    ".example.com",
 		K8sNamespace:  "default",
-		K8sAPIServer:  "https://kubernetes.default.svc",
 		UpstreamPort:  7681,
-		PodCacheTTL:   0,
 	}
 }
 

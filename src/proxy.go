@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -34,7 +36,8 @@ func NewServer(cfg Config, resolver PodResolver, logger *slog.Logger) *Server {
 		metrics:  metrics,
 		logger:   logger,
 		transport: &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
+			Proxy:                 nil,
+			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 			MaxIdleConns:          1024,
 			MaxIdleConnsPerHost:   256,
 			IdleConnTimeout:       90 * time.Second,
@@ -120,9 +123,19 @@ func (s *Server) buildProxy() *httputil.ReverseProxy {
 		},
 		Transport:     s.transport,
 		FlushInterval: -1,
+		ModifyResponse: func(res *http.Response) error {
+			if isWebSocketRequest(res.Request) || res.StatusCode == http.StatusSwitchingProtocols {
+				s.logger.Info("upstream websocket response", "status", res.StatusCode, "upstream", res.Request.URL.Host, "path", res.Request.URL.Path)
+			}
+			return nil
+		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			s.metrics.upstreamFailures.Add(1)
-			s.logger.Warn("upstream proxy error", "error", err, "method", r.Method, "path", r.URL.Path)
+			upstream := ""
+			if r.URL != nil {
+				upstream = r.URL.Host
+			}
+			s.logger.Warn("upstream proxy error", "error", err, "method", r.Method, "path", r.URL.Path, "upstream", upstream, "websocket", isWebSocketRequest(r))
 			http.Error(w, "upstream unavailable", http.StatusBadGateway)
 		},
 	}
@@ -139,4 +152,22 @@ func forwardedProto(r *http.Request) string {
 		return r.URL.Scheme
 	}
 	return "http"
+}
+
+func isWebSocketRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	return headerHasToken(r.Header, "Connection", "upgrade") && strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+}
+
+func headerHasToken(header http.Header, key, token string) bool {
+	for _, value := range header.Values(key) {
+		for _, part := range strings.Split(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return true
+			}
+		}
+	}
+	return false
 }

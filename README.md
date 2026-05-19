@@ -8,7 +8,7 @@
 client -> terminal-router -> pod(ttyd:7681)
 ```
 
-路由器会从 `Host` 中提取 pod 名称，从 Cookie 中读取并校验 JWT，检查 JWT 中 `pod` claim 携带的 Pod IP 是否与 Kubernetes 当前查询到的 Pod IP 一致。只有校验通过后，才会把 HTTP/WebSocket 流量代理到 `podIP:7681`。
+路由器会从 `Host` 中提取 pod 名称，从 Cookie 中读取并校验 JWT，检查 JWT 中 `pod` claim 携带的 Pod IP 是否与 client-go informer 缓存中的当前 Pod IP 一致。只有校验通过后，才会把 HTTP/WebSocket 流量代理到 `podIP:7681`。
 
 ## 配置
 
@@ -19,14 +19,8 @@ client -> terminal-router -> pod(ttyd:7681)
 | `JWT_HS256_SECRET` | 必填 | HS256 签名密钥。 |
 | `JWT_POD_IP_CLAIM` | `pod` | JWT 中保存 Pod IP 的 claim 名称。 |
 | `HOST_DOMAIN_SUFFIX` | 空 | 从 Host 中移除的域名后缀，例如 `.domain.com`。 |
-| `K8S_NAMESPACE` | `default` | 查询 Pod 时使用的 namespace。 |
-| `K8S_API_SERVER` | 集群内环境变量推导 | Kubernetes API 地址。 |
-| `K8S_BEARER_TOKEN` | 空 | Kubernetes API bearer token。 |
-| `K8S_BEARER_TOKEN_FILE` | ServiceAccount token 路径 | 当 `K8S_BEARER_TOKEN` 为空时读取的 token 文件。 |
-| `K8S_CA_FILE` | ServiceAccount CA 路径 | Kubernetes API CA 文件。 |
-| `K8S_INSECURE_SKIP_TLS_VERIFY` | `false` | 是否跳过 Kubernetes API TLS 校验。 |
+| `K8S_NAMESPACE` | `default` | informer 监听和查询 Pod 时使用的 namespace。 |
 | `UPSTREAM_PORT` | `7681` | ttyd 上游端口。 |
-| `POD_CACHE_TTL` | `5s` | 成功查询 Pod IP 后的缓存时间。 |
 
 ## 示例
 
@@ -48,13 +42,15 @@ JWT payload 必须包含 Pod IP：
 }
 ```
 
-路由器会查询：
+路由器会通过 client-go informer/lister 查询本地缓存：
 
 ```text
 GET /api/v1/namespaces/terminals/pods/pod-a
 ```
 
 如果返回的 `status.podIP` 等于 `10.244.1.23`，请求会被代理到 `http://10.244.1.23:7681`。
+
+服务启动时会先同步 Kubernetes informer 缓存；同步完成后才开始监听 HTTP 端口。
 
 ## 健康检查和指标
 
@@ -87,6 +83,12 @@ go build -buildvcs=false -o terminal-router ./src
 docker build -t terminal-router:latest .
 ```
 
+如果构建环境无法访问默认 Go proxy，可以指定 `GOPROXY`：
+
+```sh
+docker build --build-arg GOPROXY=https://mirrors.aliyun.com/goproxy,direct -t terminal-router:latest .
+```
+
 Dockerfile 使用 Go builder 阶段编译二进制，运行阶段使用 Alpine 镜像，并以非 root 用户运行程序。
 
 ## Kubernetes
@@ -100,6 +102,8 @@ Dockerfile 使用 Go builder 阶段编译二进制，运行阶段使用 Alpine �
 - 更新 ConfigMap 中的 `K8S_NAMESPACE`。
 - 更新 Secret 中的 `JWT_HS256_SECRET`。
 - 更新 Deployment 中的 `image`。
+
+清单中的 RBAC 会授予目标 namespace 内 Pods 的 `get`、`list`、`watch` 权限，用于 client-go informer 缓存。
 
 验证清单：
 

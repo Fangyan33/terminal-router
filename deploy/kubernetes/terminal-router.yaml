@@ -12,7 +12,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get"]
+    verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -49,7 +49,6 @@ data:
   HOST_DOMAIN_SUFFIX: ".domain.com"
   K8S_NAMESPACE: "default"
   UPSTREAM_PORT: "7681"
-  POD_CACHE_TTL: "5s"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -71,6 +70,9 @@ spec:
       serviceAccountName: terminal-router
       securityContext:
         runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
       containers:
         - name: terminal-router
           image: terminal-router:latest
