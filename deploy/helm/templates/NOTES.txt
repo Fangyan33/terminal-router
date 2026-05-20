@@ -1,0 +1,11 @@
+terminal-router has been installed.
+
+Release namespace: {{ .Release.Namespace }}
+Service name: {{ include "terminal-router.fullname" . }}
+
+Update these values for production deployments:
+- image.repository
+- image.tag
+- config.hostDomainSuffix
+- config.k8sNamespace if terminal-router should watch pods outside the release namespace
+- secret.jwtHS256Secret or secret.existingSecret
