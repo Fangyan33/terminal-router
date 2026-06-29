@@ -71,7 +71,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	jwtPodIP, err := s.auth.Authenticate(r)
+	jwtPodAddress, err := s.auth.Authenticate(r)
 	if err != nil {
 		s.metrics.authFailures.Add(1)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -89,16 +89,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if jwtPodIP.Compare(k8sPodIP) != 0 {
+	if jwtPodAddress.Addr.Compare(k8sPodIP) != 0 {
 		s.metrics.podIPMismatchFailures.Add(1)
-		s.logger.Warn("pod ip mismatch", "pod", podName, "jwt_ip", jwtPodIP.String(), "k8s_ip", k8sPodIP.String())
+		s.logger.Warn("pod ip mismatch", "pod", podName, "jwt_ip", jwtPodAddress.Addr.String(), "k8s_ip", k8sPodIP.String())
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
 
+	upstreamPort := uint16(s.cfg.UpstreamPort)
+	if jwtPodAddress.HasPort {
+		upstreamPort = jwtPodAddress.Port
+	}
 	target := &url.URL{
 		Scheme: "http",
-		Host:   netip.AddrPortFrom(k8sPodIP, uint16(s.cfg.UpstreamPort)).String(),
+		Host:   netip.AddrPortFrom(k8sPodIP, upstreamPort).String(),
 	}
 	ctx := context.WithValue(r.Context(), upstreamURLKey, target)
 

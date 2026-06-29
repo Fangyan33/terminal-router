@@ -26,6 +26,12 @@ type Authenticator struct {
 	PodIPClaim string
 }
 
+type AuthenticatedPodAddress struct {
+	Addr    netip.Addr
+	Port    uint16
+	HasPort bool
+}
+
 func NewAuthenticator(cfg Config) *Authenticator {
 	return &Authenticator{
 		CookieName: cfg.JWTCookieName,
@@ -34,30 +40,43 @@ func NewAuthenticator(cfg Config) *Authenticator {
 	}
 }
 
-func (a *Authenticator) Authenticate(r *http.Request) (netip.Addr, error) {
+func (a *Authenticator) Authenticate(r *http.Request) (AuthenticatedPodAddress, error) {
 	cookie, err := r.Cookie(a.CookieName)
 	if err != nil {
-		return netip.Addr{}, ErrMissingToken
+		return AuthenticatedPodAddress{}, ErrMissingToken
 	}
 
 	claims, err := parseHS256JWT(cookie.Value, a.Secret)
 	if err != nil {
-		return netip.Addr{}, ErrInvalidToken
+		return AuthenticatedPodAddress{}, ErrInvalidToken
 	}
 
 	raw, ok := claims[a.PodIPClaim]
 	if !ok {
-		return netip.Addr{}, ErrMissingClaim
+		return AuthenticatedPodAddress{}, ErrMissingClaim
 	}
 	podIP, ok := raw.(string)
 	if !ok || podIP == "" {
-		return netip.Addr{}, ErrInvalidPodIP
+		return AuthenticatedPodAddress{}, ErrInvalidPodIP
 	}
-	addr, err := netip.ParseAddr(podIP)
-	if err != nil {
-		return netip.Addr{}, ErrInvalidPodIP
+	return parsePodAddress(podIP)
+}
+
+func parsePodAddress(value string) (AuthenticatedPodAddress, error) {
+	value = strings.TrimSpace(value)
+	addr, err := netip.ParseAddr(value)
+	if err == nil {
+		return AuthenticatedPodAddress{Addr: addr}, nil
 	}
-	return addr, nil
+	addrPort, err := netip.ParseAddrPort(value)
+	if err == nil {
+		return AuthenticatedPodAddress{
+			Addr:    addrPort.Addr(),
+			Port:    addrPort.Port(),
+			HasPort: true,
+		}, nil
+	}
+	return AuthenticatedPodAddress{}, ErrInvalidPodIP
 }
 
 func parseHS256JWT(token string, secret []byte) (map[string]any, error) {

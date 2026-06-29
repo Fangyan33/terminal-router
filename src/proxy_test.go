@@ -105,6 +105,36 @@ func TestServerProxiesWhenPodIPMatches(t *testing.T) {
 	}
 }
 
+func TestServerProxiesToJWTProvidedPort(t *testing.T) {
+	cfg := testConfig()
+	cfg.UpstreamPort = 7681
+	ip := netip.MustParseAddr("10.244.1.23")
+	server := NewServer(cfg, staticResolver{ip: ip}, testLogger())
+	server.proxy.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "10.244.1.23:8080" {
+			t.Fatalf("got upstream host %q", r.URL.Host)
+		}
+		return &http.Response{
+			StatusCode: http.StatusAccepted,
+			Status:     "202 Accepted",
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("proxied")),
+			Request:    r,
+		}, nil
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "http://pod-a.example.com/shell", nil)
+	req.AddCookie(&http.Cookie{Name: cfg.JWTCookieName, Value: signedToken(t, cfg.JWTSecret, cfg.JWTPodIPClaim, ip.String()+":8080")})
+	rec := httptest.NewRecorder()
+
+	server.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusAccepted {
+		body, _ := io.ReadAll(rec.Body)
+		t.Fatalf("got status %d body %q, want %d", rec.Code, string(body), http.StatusAccepted)
+	}
+}
+
 func TestServerProxiesWebSocketUpgradeHeaders(t *testing.T) {
 	cfg := testConfig()
 	ip := netip.MustParseAddr("10.244.1.23")

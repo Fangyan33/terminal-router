@@ -24,8 +24,34 @@ func TestAuthenticateCookieJWT(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if got.String() != "10.244.1.23" {
-		t.Fatalf("got %q", got.String())
+	if got.Addr.String() != "10.244.1.23" {
+		t.Fatalf("got addr %q", got.Addr.String())
+	}
+	if got.HasPort {
+		t.Fatalf("got HasPort=true, want false")
+	}
+}
+
+func TestAuthenticateCookieJWTWithPort(t *testing.T) {
+	cfg := testConfig()
+	auth := NewAuthenticator(cfg)
+	token := signedToken(t, cfg.JWTSecret, cfg.JWTPodIPClaim, "10.244.1.23:8080")
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.AddCookie(&http.Cookie{Name: cfg.JWTCookieName, Value: token})
+
+	got, err := auth.Authenticate(req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got.Addr.String() != "10.244.1.23" {
+		t.Fatalf("got addr %q", got.Addr.String())
+	}
+	if !got.HasPort {
+		t.Fatalf("got HasPort=false, want true")
+	}
+	if got.Port != 8080 {
+		t.Fatalf("got port %d, want 8080", got.Port)
 	}
 }
 
@@ -35,6 +61,19 @@ func TestAuthenticateRejectsMissingCookie(t *testing.T) {
 
 	if _, err := auth.Authenticate(req); err != ErrMissingToken {
 		t.Fatalf("got %v, want %v", err, ErrMissingToken)
+	}
+}
+
+func TestAuthenticateRejectsInvalidPodAddress(t *testing.T) {
+	cfg := testConfig()
+	auth := NewAuthenticator(cfg)
+	token := signedToken(t, cfg.JWTSecret, cfg.JWTPodIPClaim, "10.244.1.23:not-a-port")
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.AddCookie(&http.Cookie{Name: cfg.JWTCookieName, Value: token})
+
+	if _, err := auth.Authenticate(req); err != ErrInvalidPodIP {
+		t.Fatalf("got %v, want %v", err, ErrInvalidPodIP)
 	}
 }
 
